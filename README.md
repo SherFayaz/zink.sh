@@ -1,5 +1,7 @@
 # zink.sh
 
+Soon we will updated it.
+
 **Lean, self-hosted Odoo hosting for your own Ubuntu servers.** Create Odoo instances, attach git repositories, deploy on push, get HTTPS, backups, staging and self-healing, from a single command and with nothing else running on the server.
 
 ```bash
