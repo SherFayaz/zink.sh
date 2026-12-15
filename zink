@@ -1,0 +1,1558 @@
+#!/usr/bin/env bash
+#
+# zink - lean, self-hosted Odoo hosting for Ubuntu servers.
+#
+#   https://github.com/fgtechnologysol/zink.sh   (MIT)
+#
+# One script, no daemon, no database of its own. State lives in plain files
+# under /etc/zink, instances run natively under their own Linux user with a
+# systemd unit, a uv-managed Python venv, a PostgreSQL role and an nginx site.
+#
+set -Eeuo pipefail
+
+ZINK_VERSION="0.1.0"
+
+ZINK_ETC="${ZINK_ETC:-/etc/zink}"
+ZINK_HOME="${ZINK_HOME:-/opt/zink}"
+ZINK_VAR="${ZINK_VAR:-/var/lib/zink}"
+ZINK_RUN="${ZINK_RUN:-/run/zink}"
+ZINK_BACKUPS="${ZINK_BACKUPS:-/var/backups/zink}"
+ZINK_LIB="${ZINK_LIB:-/usr/local/lib/zink}"
+ZINK_BIN="${ZINK_BIN:-/usr/local/bin/zink}"
+ZINK_REPO_RAW="${ZINK_REPO_RAW:-https://raw.githubusercontent.com/fgtechnologysol/zink.sh/main}"
+
+# Optional server-wide settings (ZINK_EMAIL, ZINK_KEEP, ZINK_ALERT_WEBHOOK, ZINK_BACKUP_REMOTE, ...)
+if [[ -f $ZINK_ETC/zink.conf ]]; then
+  # shellcheck disable=SC1091
+  source "$ZINK_ETC/zink.conf"
+fi
+ZINK_KEEP="${ZINK_KEEP:-7}"
+ZINK_EMAIL="${ZINK_EMAIL:-}"
+ZINK_ALERT_WEBHOOK="${ZINK_ALERT_WEBHOOK:-}"
+ZINK_BACKUP_REMOTE="${ZINK_BACKUP_REMOTE:-}"
+
+CMD=""
+YES=0
+
+# ---------------------------------------------------------------- output ----
+if [[ -t 2 ]]; then
+  C_R=$'\e[31m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_B=$'\e[1m'; C_0=$'\e[0m'
+else
+  C_R=""; C_G=""; C_Y=""; C_B=""; C_0=""
+fi
+log()  { printf '%s==>%s %s\n' "$C_G" "$C_0" "$*" >&2; }
+warn() { printf '%swarn:%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die()  { printf '%serror:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+need_root() {
+  [[ ${ZINK_NO_RUNUSER:-} == 1 ]] && return 0
+  [[ $EUID -eq 0 ]] || die "run as root (try: sudo zink $CMD ...)"
+  mkdir -p "$ZINK_RUN"
+}
+
+confirm() {
+  if (( YES )); then return 0; fi
+  [[ -t 0 ]] || die "needs confirmation; re-run with --yes"
+  local a
+  read -r -p "$1 [y/N] " a
+  [[ $a == y || $a == Y ]]
+}
+
+# ----------------------------------------------------------------- paths ----
+inst_dir()   { echo "$ZINK_HOME/instances/$1"; }
+inst_user()  { echo "odoo-$1"; }
+inst_db()    { local n=$1; echo "${n//-/_}"; }
+inst_state() { echo "$ZINK_ETC/instances/$1.conf"; }
+inst_repos() { echo "$ZINK_ETC/instances/$1.repos"; }
+inst_over()  { echo "$ZINK_ETC/instances/$1.overrides"; }
+
+validate_name() {
+  [[ $1 =~ ^[a-z][a-z0-9-]{1,30}[a-z0-9]$ ]] ||
+    die "invalid name '$1' (3-32 chars: a-z, 0-9, '-'; must start with a letter)"
+}
+
+list_instances() {
+  local f
+  for f in "$ZINK_ETC"/instances/*.conf; do
+    [[ -f $f ]] || continue
+    basename "$f" .conf
+  done
+}
+count_instances() { list_instances | wc -l; }
+
+# ----------------------------------------------------------------- state ----
+# State files are plain `KEY=value` shell fragments (mode 600).
+state_set() { # name KEY value
+  local f k=$2 v=$3
+  f=$(inst_state "$1")
+  mkdir -p "$ZINK_ETC/instances"
+  touch "$f"; chmod 600 "$f"
+  ( umask 077; { grep -v "^${k}=" "$f" || true; } > "$f.tmp" )
+  printf '%s=%q\n' "$k" "$v" >> "$f.tmp"
+  chmod 600 "$f.tmp"   # state holds the admin and master passwords
+  mv "$f.tmp" "$f"
+}
+
+# Loads instance state into globals: NAME IUSER IDB IDIR + stored keys.
+load_instance() {
+  NAME=$1
+  validate_name "$NAME"
+  local f; f=$(inst_state "$NAME")
+  [[ -f $f ]] || die "no such instance: $NAME (see: zink list)"
+  VERSION=""; PORT=""; GEVENT_PORT=""; PRODUCTION=0; DOMAINS=""; ADMIN_PW=""
+  MASTER_PW=""; PYVER=""; RUNNING=0; CREATED=""; STAGING_OF=""; LAST_DEPLOY=""
+  # shellcheck disable=SC1090
+  source "$f"
+  IUSER=$(inst_user "$NAME"); IDB=$(inst_db "$NAME"); IDIR=$(inst_dir "$NAME")
+}
+
+# Run a command as the instance's Linux user, in its home.
+as_user() {
+  local u=$1; shift
+  if [[ ${ZINK_NO_RUNUSER:-} == 1 ]]; then
+    ( cd "$IDIR" && env HOME="$IDIR" "$@" )
+  else
+    ( cd "$IDIR" && runuser -u "$u" -- env HOME="$IDIR" \
+        UV_CACHE_DIR="$ZINK_VAR/uv-cache" UV_PYTHON_INSTALL_DIR="$ZINK_HOME/python" "$@" )
+  fi
+}
+
+git_as() { # keyfile git-args...   (keyfile may be empty)
+  local key=$1; shift
+  local ssh="ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+  if [[ -n $key && -f $key ]]; then ssh+=" -i $key -o IdentitiesOnly=yes"; fi
+  as_user "$IUSER" env GIT_SSH_COMMAND="$ssh" GIT_TERMINAL_PROMPT=0 git "$@"
+}
+
+psql_admin() { ( cd / && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -qAt "$@" ); }
+
+# ---------------------------------------------------------------- tuning ----
+# calc_tune CORES RAM_MB N_INSTANCES PRODUCTION -> "workers cron soft_bytes hard_bytes"
+# Heuristic: give instances 70% of RAM split evenly, assume an average worker
+# uses about half its soft limit, cap by 2*cores+1 (Odoo's own guidance).
+calc_tune() {
+  local cores=$1 ram=$2 n=$3 prod=${4:-1}
+  if (( n < 1 )); then n=1; fi
+  local budget=$(( ram * 70 / 100 / n ))
+  local soft=1024 hard=1280
+  if (( budget < 1536 )); then soft=512; hard=640; fi
+  local by_cpu=$(( cores * 2 + 1 )) by_mem=$(( budget / (soft / 2) ))
+  local w=$by_cpu
+  if (( by_mem < w )); then w=$by_mem; fi
+  if (( w < 2 )); then w=2; fi
+  if (( w > 24 )); then w=24; fi
+  if (( prod != 1 && w > 2 )); then w=2; fi
+  local cron=1
+  if (( w >= 6 )); then cron=2; fi
+  echo "$w $cron $(( soft * 1048576 )) $(( hard * 1048576 ))"
+}
+
+py_for_version() {
+  case $1 in
+    16.0) echo "${ZINK_PYTHON_16:-3.10}" ;;
+    17.0) echo "${ZINK_PYTHON_17:-3.10}" ;;
+    18.0) echo "${ZINK_PYTHON_18:-3.11}" ;;
+    19.0) echo "${ZINK_PYTHON_19:-3.11}" ;;
+    *) die "unsupported Odoo version '$1' (supported: 16.0 17.0 18.0 19.0)" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- config ----
+is_locked() {
+  case $1 in
+    addons_path|data_dir|db_name|dbfilter|http_interface|http_port|gevent_port|longpolling_port|\
+    proxy_mode|list_db|admin_passwd|db_host|db_user|db_password|db_port|logfile) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Repos file format: name|url|branch|subdir|flags   (flags: enterprise,private)
+repos_list() {
+  local f; f=$(inst_repos "$1")
+  if [[ -f $f ]]; then cat "$f"; fi
+}
+
+build_addons_path() {
+  local ent=() oth=() rname url br sub flags p
+  while IFS='|' read -r rname url br sub flags; do
+    [[ -n $rname ]] || continue
+    p="$IDIR/repos/$rname"
+    if [[ -n $sub ]]; then p+="/$sub"; fi
+    [[ -d $p ]] || continue
+    if [[ ,$flags, == *,enterprise,* ]]; then ent+=("$p"); else oth+=("$p"); fi
+  done < <(repos_list "$NAME")
+  local paths=("${ent[@]}" "${oth[@]}" "$IDIR/odoo/addons" "$IDIR/odoo/odoo/addons")
+  local IFS=,
+  echo "${paths[*]}"
+}
+
+render_conf() {
+  local cores ram n w cron soft hard
+  cores=${ZINK_CORES:-$(nproc)}
+  ram=${ZINK_RAM_MB:-$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)}
+  n=$(count_instances)
+  read -r w cron soft hard < <(calc_tune "$cores" "$ram" "$n" "${PRODUCTION:-0}")
+
+  local gkey=gevent_port
+  if [[ $VERSION == 16.0 ]]; then gkey=longpolling_port; fi
+
+  local -A conf=(
+    [workers]=$w [max_cron_threads]=$cron
+    [limit_memory_soft]=$soft [limit_memory_hard]=$hard
+    [limit_time_cpu]=600 [limit_time_real]=1200 [limit_request]=8192
+    [log_level]=info
+  )
+  local -A lock=(
+    [addons_path]="$(build_addons_path)"
+    [data_dir]="$IDIR/data"
+    [db_name]="$IDB"
+    [dbfilter]="^$IDB\$"
+    [http_interface]=127.0.0.1
+    [http_port]=$PORT
+    [$gkey]=$GEVENT_PORT
+    [proxy_mode]=True
+    [list_db]=False
+    [admin_passwd]=$MASTER_PW
+  )
+
+  local of line k v
+  of=$(inst_over "$NAME")
+  if [[ -f $of ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ ^[[:space:]]*(#|$) ]]; then continue; fi
+      if [[ $line =~ ^[[:space:]]*([a-z_0-9]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+        k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+        v=${v%"${v##*[![:space:]]}"}
+        if is_locked "$k"; then warn "ignoring zink-managed key '$k' in overrides"; else conf[$k]=$v; fi
+      fi
+    done < "$of"
+  fi
+
+  local tmp="$IDIR/odoo.conf.tmp" key
+  {
+    echo "# Managed by zink ($NAME). Change settings with: zink config set $NAME <key> <value>"
+    echo "[options]"
+    for key in $(printf '%s\n' "${!conf[@]}" "${!lock[@]}" | sort -u); do
+      if [[ -v lock[$key] ]]; then
+        printf '%s = %s\n' "$key" "${lock[$key]}"
+      else
+        printf '%s = %s\n' "$key" "${conf[$key]}"
+      fi
+    done
+  } > "$tmp"
+  chmod 640 "$tmp"
+  if [[ ${ZINK_NO_RUNUSER:-} != 1 ]]; then chown "root:$IUSER" "$tmp"; fi
+  mv "$tmp" "$IDIR/odoo.conf"
+}
+
+# --------------------------------------------------------------- systemd ----
+write_unit() {
+  cat > "/etc/systemd/system/zink-$NAME.service" <<EOF
+[Unit]
+Description=Odoo $VERSION instance '$NAME' (zink)
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=$IUSER
+Group=$IUSER
+WorkingDirectory=$IDIR
+ExecStart=$IDIR/venv/bin/python $IDIR/odoo/odoo-bin -c $IDIR/odoo.conf
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=120
+LimitNOFILE=65536
+MemoryAccounting=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+}
+
+svc_start()   { state_set "$NAME" RUNNING 1; RUNNING=1; systemctl start "zink-$NAME.service"; }
+svc_stop()    { state_set "$NAME" RUNNING 0; RUNNING=0; systemctl stop "zink-$NAME.service"; }
+svc_restart() { state_set "$NAME" RUNNING 1; RUNNING=1; systemctl restart "zink-$NAME.service"; }
+svc_active()  { systemctl is-active --quiet "zink-$NAME.service"; }
+
+wait_healthy() { # port [timeout_s]
+  local port=$1 timeout=${2:-120} t=0
+  while (( t < timeout )); do
+    if curl -fs -m 3 -o /dev/null "http://127.0.0.1:$port/web/health" 2>/dev/null; then return 0; fi
+    sleep 2; t=$(( t + 2 ))
+  done
+  return 1
+}
+
+# ----------------------------------------------------------------- nginx ----
+nginx_reload() {
+  nginx -t >/dev/null 2>&1 || { nginx -t; die "nginx config test failed"; }
+  systemctl reload nginx
+}
+
+nginx_locations() {
+  local ws=/websocket
+  if [[ $VERSION == 16.0 ]]; then ws=/longpolling; fi
+  cat <<EOF
+  client_max_body_size 256m;
+  gzip on;
+  gzip_min_length 1024;
+  gzip_types text/css text/plain text/xml application/xml application/json application/javascript text/javascript image/svg+xml;
+
+  location / {
+    proxy_pass http://127.0.0.1:$PORT;
+    include snippets/zink-proxy.conf;
+  }
+  location $ws {
+    proxy_pass http://127.0.0.1:$GEVENT_PORT;
+    include snippets/zink-proxy.conf;
+    proxy_set_header Upgrade \$http_upgrade;
+    proxy_set_header Connection \$zink_connection_upgrade;
+  }
+EOF
+}
+
+render_nginx() {
+  local site="/etc/nginx/sites-available/zink-$NAME.conf"
+  local link="/etc/nginx/sites-enabled/zink-$NAME.conf"
+  local names; names=$(echo "$DOMAINS" | xargs)
+  if [[ -z $names ]]; then rm -f "$site" "$link"; return 0; fi
+  local cert="/etc/letsencrypt/live/$NAME"
+  {
+    echo "# Managed by zink ($NAME)"
+    if [[ -f $cert/fullchain.pem ]]; then
+      cat <<EOF
+server {
+  listen 80;
+  listen [::]:80;
+  server_name $names;
+  location ^~ /.well-known/acme-challenge/ { root /var/www/zink-acme; }
+  location / { return 301 https://\$host\$request_uri; }
+}
+server {
+  listen 443 ssl http2;
+  listen [::]:443 ssl http2;
+  server_name $names;
+  ssl_certificate $cert/fullchain.pem;
+  ssl_certificate_key $cert/privkey.pem;
+  ssl_protocols TLSv1.2 TLSv1.3;
+  ssl_session_cache shared:zink_ssl:10m;
+  ssl_session_timeout 1d;
+  add_header Strict-Transport-Security "max-age=31536000" always;
+  add_header X-Content-Type-Options nosniff always;
+$(nginx_locations)
+}
+EOF
+    else
+      cat <<EOF
+server {
+  listen 80;
+  listen [::]:80;
+  server_name $names;
+  location ^~ /.well-known/acme-challenge/ { root /var/www/zink-acme; }
+$(nginx_locations)
+}
+EOF
+    fi
+  } > "$site.tmp"
+  mv "$site.tmp" "$site"
+  ln -sf "$site" "$link"
+}
+
+cert_issue() { # certname domain...
+  local cname=$1; shift
+  local args=() d
+  for d in "$@"; do args+=(-d "$d"); done
+  local mail=(--register-unsafely-without-email)
+  if [[ -n $ZINK_EMAIL ]]; then mail=(-m "$ZINK_EMAIL"); fi
+  certbot certonly --webroot -w /var/www/zink-acme --cert-name "$cname" "${args[@]}" \
+    --non-interactive --agree-tos "${mail[@]}" --expand --keep-until-expiring \
+    --deploy-hook "systemctl reload nginx"
+}
+
+local_ip() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -1; }
+
+dns_check() {
+  local d=$1 ip mine
+  ip=$(getent ahostsv4 "$d" | awk 'NR==1{print $1}') || true
+  mine=$(local_ip)
+  if [[ -z $ip ]]; then
+    warn "$d has no A record yet; certificate issuance will fail until DNS points to this server ($mine)"
+    return 1
+  elif [[ -n $mine && $ip != "$mine" ]]; then
+    warn "$d resolves to $ip but this server's address is $mine (fine behind NAT/proxy; otherwise fix DNS)"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- alerts ----
+alert() { # key message
+  local key=$1 msg
+  msg="$(hostname): $2"
+  warn "$msg"
+  [[ -n $ZINK_ALERT_WEBHOOK ]] || return 0
+  mkdir -p "$ZINK_RUN/alerts"
+  local f="$ZINK_RUN/alerts/$key"
+  if [[ -f $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < 3600 )); then return 0; fi
+  touch "$f"
+  msg=${msg//\\/\\\\}; msg=${msg//\"/\\\"}
+  curl -fsS -m 10 -X POST -H 'Content-Type: application/json' \
+    -d "{\"text\":\"$msg\"}" "$ZINK_ALERT_WEBHOOK" >/dev/null || true
+}
+
+# -------------------------------------------------------- repos / deploys ----
+req_hash() {
+  local files=() f
+  files+=("$IDIR/odoo/requirements.txt")
+  for f in "$IDIR"/repos/*/requirements.txt; do [[ -f $f ]] && files+=("$f"); done
+  cat "${files[@]}" 2>/dev/null | sha256sum | cut -d' ' -f1
+}
+
+install_requirements() {
+  local args=(-r "$IDIR/odoo/requirements.txt") f
+  for f in "$IDIR"/repos/*/requirements.txt; do [[ -f $f ]] && args+=(-r "$f"); done
+  log "[$NAME] installing Python dependencies (uv)"
+  as_user "$IUSER" "$ZINK_HOME/tool/bin/uv" pip install --python "$IDIR/venv/bin/python" "${args[@]}"
+  req_hash > "$IDIR/.reqhash"
+}
+
+# changed_modules REPO_DIR OLD NEW -> comma list of Odoo modules touched between two commits
+changed_modules() {
+  local repo=$1 old=$2 new=$3 d m
+  local -A seen=()
+  while IFS= read -r d; do
+    while [[ $d != . && $d != / && -n $d ]]; do
+      if [[ -f $repo/$d/__manifest__.py ]]; then m=$(basename -- "$d"); seen[$m]=1; break; fi
+      d=$(dirname -- "$d")
+    done
+  done < <(as_user "$IUSER" git -C "$repo" diff --name-only "$old" "$new" 2>/dev/null |
+             xargs -d '\n' -r -n1 dirname | sort -u)
+  if (( ${#seen[@]} )); then printf '%s\n' "${!seen[@]}" | sort | paste -sd, -; fi
+}
+
+# Targets: label|dir|url|branch|keyfile
+deploy_targets() { # include_core(0/1)
+  local rname url br sub flags key
+  if [[ $1 == 1 ]]; then echo "odoo|$IDIR/odoo|https://github.com/odoo/odoo.git|$VERSION|"; fi
+  while IFS='|' read -r rname url br sub flags; do
+    [[ -n $rname ]] || continue
+    key=""
+    if [[ ,$flags, == *,private,* ]]; then key="$IDIR/keys/$rname"; fi
+    echo "$rname|$IDIR/repos/$rname|$url|$br|$key"
+  done < <(repos_list "$NAME")
+}
+
+# sync_target LABEL DIR URL BRANCH KEY -> sets T_OLD T_NEW (new commit, not yet checked out for existing repos)
+sync_target() {
+  local label=$1 dir=$2 url=$3 br=$4 key=$5
+  T_OLD=""; T_NEW=""
+  if [[ -d $dir/.git ]]; then
+    T_OLD=$(git_as "$key" -C "$dir" rev-parse HEAD)
+    git_as "$key" -C "$dir" fetch --quiet --depth 1 origin "$br" ||
+      { warn "[$NAME] fetch failed for $label"; return 1; }
+    T_NEW=$(git_as "$key" -C "$dir" rev-parse FETCH_HEAD)
+  else
+    log "[$NAME] cloning $label ($br)"
+    git_as "$key" clone --quiet --depth 1 --branch "$br" --single-branch "$url" "$dir" ||
+      { warn "[$NAME] clone failed for $label"; return 1; }
+    T_NEW=$(git_as "$key" -C "$dir" rev-parse HEAD)
+  fi
+}
+
+lock_instance() { # name [wait]
+  mkdir -p "$ZINK_RUN"
+  exec 9>"$ZINK_RUN/lock-$1"
+  if [[ ${2:-} == wait ]]; then flock -w 900 9 || die "timed out waiting for another operation on $1"
+  else flock -n 9 || die "another operation is running on $1"; fi
+}
+
+# ---------------------------------------------------------------- backup ----
+backup_dir()  { echo "$ZINK_BACKUPS/$1"; }
+backup_list() { # name -> stamps, oldest first
+  local d; d=$(backup_dir "$1")
+  [[ -d $d ]] || return 0
+  find "$d" -mindepth 1 -maxdepth 1 -type d -name '2*' -printf '%f\n' | sort
+}
+backup_meta() { # name stamp key
+  local f; f="$(backup_dir "$1")/$2/meta"
+  [[ -f $f ]] && sed -n "s/^$3=//p" "$f" | head -1
+  return 0
+}
+
+# backup_instance [tag]  (uses loaded instance globals); prints the stamp
+backup_instance() {
+  local tag=${1:-manual} stamp dest tmp prev src
+  stamp=$(date +%Y%m%dT%H%M%S)
+  dest="$(backup_dir "$NAME")/$stamp"
+  tmp="$(backup_dir "$NAME")/.tmp-$stamp"
+  mkdir -p "$tmp"; chmod 700 "$(backup_dir "$NAME")" "$tmp"
+  log "[$NAME] dumping database"
+  as_user "$IUSER" pg_dump -Fc "$IDB" > "$tmp/db.dump" || { rm -rf "$tmp"; die "pg_dump failed"; }
+  as_user "$IUSER" pg_restore -l "$tmp/db.dump" >/dev/null || { rm -rf "$tmp"; die "backup verification failed"; }
+  src="$IDIR/data/filestore/$IDB"
+  mkdir -p "$tmp/filestore"
+  if [[ -d $src ]]; then
+    prev=$(backup_list "$NAME" | tail -1)
+    local link=()
+    if [[ -n $prev && -d "$(backup_dir "$NAME")/$prev/filestore" ]]; then
+      link=(--link-dest="$(backup_dir "$NAME")/$prev/filestore")
+    fi
+    log "[$NAME] snapshotting filestore (incremental, hard-linked)"
+    rsync -a "${link[@]}" "$src/" "$tmp/filestore/"
+  fi
+  { echo "name=$NAME"; echo "version=$VERSION"; echo "db=$IDB"; echo "tag=$tag"; echo "created=$stamp"; } > "$tmp/meta"
+  mv "$tmp" "$dest"
+  # retention
+  local old
+  while IFS= read -r old; do
+    [[ -n $old ]] && rm -rf "${ZINK_BACKUPS:?}/$NAME/$old"
+  done < <(backup_list "$NAME" | head -n "-$ZINK_KEEP")
+  if [[ -n $ZINK_BACKUP_REMOTE ]]; then
+    if have rclone; then
+      log "[$NAME] syncing backups to $ZINK_BACKUP_REMOTE"
+      rclone sync "$(backup_dir "$NAME")" "$ZINK_BACKUP_REMOTE/$NAME" --exclude '.tmp-*/**' ||
+        warn "remote sync failed (local backup is fine)"
+    else
+      warn "ZINK_BACKUP_REMOTE is set but rclone is not installed"
+    fi
+  fi
+  BACKUP_STAMP=$stamp
+  log "[$NAME] backup ready: $dest ($(du -sh "$dest" | cut -f1))"
+}
+
+# restore_instance STAMP
+restore_instance() {
+  local stamp=$1 b; b="$(backup_dir "$NAME")/$stamp"
+  [[ -f $b/db.dump ]] || die "backup not found: $b"
+  local was=$RUNNING
+  svc_stop || true
+  log "[$NAME] restoring database"
+  psql_admin -d postgres -c "DROP DATABASE IF EXISTS \"$IDB\" WITH (FORCE)"
+  psql_admin -d postgres -c "CREATE DATABASE \"$IDB\" OWNER \"$IUSER\" TEMPLATE template0 ENCODING 'UTF8'"
+  as_user "$IUSER" pg_restore --no-owner -d "$IDB" < "$b/db.dump" ||
+    warn "pg_restore reported non-fatal errors (common for extensions); check the app"
+  log "[$NAME] restoring filestore"
+  mkdir -p "$IDIR/data/filestore/$IDB"
+  rsync -a --delete "$b/filestore/" "$IDIR/data/filestore/$IDB/"
+  chown -R "$IUSER:$IUSER" "$IDIR/data"
+  if [[ $was == 1 ]]; then svc_start; fi
+}
+
+# ---------------------------------------------------------------- create ----
+ensure_python() {
+  local py=$1
+  [[ -x $ZINK_HOME/tool/bin/uv ]] || die "server not initialised; run: zink init"
+  UV_PYTHON_INSTALL_DIR="$ZINK_HOME/python" "$ZINK_HOME/tool/bin/uv" python install "$py"
+}
+
+alloc_ports() {
+  local p=8100 used f
+  used=" "
+  for f in "$ZINK_ETC"/instances/*.conf; do
+    [[ -f $f ]] || continue
+    # shellcheck disable=SC1090
+    used+="$( ( source "$f"; echo "${PORT:-} ${GEVENT_PORT:-}" ) ) "
+  done
+  while :; do
+    if [[ $used != *" $p "* && $used != *" $((p+1)) "* ]] && ! port_busy "$p" && ! port_busy $((p+1)); then
+      ALLOC_HTTP=$p; ALLOC_GEVENT=$((p+1)); return 0
+    fi
+    p=$(( p + 2 ))
+  done
+}
+port_busy() { ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]$1\$"; }
+
+rand() { openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c "${1:-24}"; }
+
+destroy_instance() { # name keep_backups(0/1)
+  local name=$1 keep=${2:-0}
+  load_instance "$name"
+  systemctl disable --now "zink-$NAME.service" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/zink-$NAME.service"
+  systemctl daemon-reload || true
+  rm -f "/etc/nginx/sites-enabled/zink-$NAME.conf" "/etc/nginx/sites-available/zink-$NAME.conf"
+  nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+  psql_admin -d postgres -c "DROP DATABASE IF EXISTS \"$IDB\" WITH (FORCE)" || true
+  psql_admin -d postgres -c "DROP ROLE IF EXISTS \"$IUSER\"" || true
+  if id "$IUSER" >/dev/null 2>&1; then userdel "$IUSER" >/dev/null 2>&1 || true; fi
+  if [[ -n $IDIR && $IDIR == "$ZINK_HOME"/instances/?* ]]; then rm -rf "$IDIR"; fi
+  if (( ! keep )); then rm -rf "${ZINK_BACKUPS:?}/$NAME"; fi
+  rm -f "$(inst_state "$NAME")" "$(inst_repos "$NAME")" "$(inst_over "$NAME")" \
+        "$ZINK_VAR/$NAME.prev" "$ZINK_RUN/lock-$NAME"
+  rm -rf "$ZINK_VAR/$NAME.config.history"
+  if [[ -d /etc/letsencrypt/live/$NAME ]] && have certbot; then
+    certbot delete --cert-name "$NAME" --non-interactive >/dev/null 2>&1 || true
+  fi
+}
+
+create_cleanup() {
+  local rc=$?
+  if (( rc != 0 )) && [[ -n ${CREATING:-} ]]; then
+    warn "create failed; rolling back '$CREATING'"
+    ( destroy_instance "$CREATING" 0 ) || true
+  fi
+}
+
+# create_instance NAME VERSION PRODUCTION INIT_DB
+create_instance() {
+  local name=$1 version=$2 prod=$3 init=$4
+  validate_name "$name"
+  [[ $version =~ ^(16|17|18|19)\.0$ ]] || die "--version must be one of 16.0 17.0 18.0 19.0"
+  [[ ! -f $(inst_state "$name") ]] || die "instance '$name' already exists"
+  [[ -x $ZINK_HOME/tool/bin/uv ]] || die "server not initialised; run: zink init"
+  local pyver; pyver=$(py_for_version "$version")
+  alloc_ports
+  log "[$name] creating Odoo $version instance (python $pyver)"
+  ensure_python "$pyver"
+
+  mkdir -p "$ZINK_ETC/instances" "$ZINK_VAR"
+  state_set "$name" VERSION "$version"
+  state_set "$name" PORT "$ALLOC_HTTP"
+  state_set "$name" GEVENT_PORT "$ALLOC_GEVENT"
+  state_set "$name" PRODUCTION "$prod"
+  state_set "$name" DOMAINS ""
+  state_set "$name" ADMIN_PW "$(rand 20)"
+  state_set "$name" MASTER_PW "$(rand 28)"
+  state_set "$name" PYVER "$pyver"
+  state_set "$name" RUNNING 0
+  state_set "$name" CREATED "$(date -Is)"
+  CREATING=$name
+  trap create_cleanup EXIT
+
+  load_instance "$name"
+  mkdir -p "$ZINK_HOME/instances"
+  useradd --system --user-group --home-dir "$IDIR" --no-create-home \
+          --shell /usr/sbin/nologin --groups zink "$IUSER"
+  install -d -m 750 -o "$IUSER" -g "$IUSER" "$IDIR"
+  install -d -m 700 -o "$IUSER" -g "$IUSER" "$IDIR/keys" "$IDIR/.ssh"
+  install -d -m 750 -o "$IUSER" -g "$IUSER" "$IDIR/data" "$IDIR/repos"
+
+  psql_admin -d postgres -c "CREATE ROLE \"$IUSER\" LOGIN"
+  psql_admin -d postgres -c "CREATE DATABASE \"$IDB\" OWNER \"$IUSER\" TEMPLATE template0 ENCODING 'UTF8'"
+
+  log "[$name] fetching Odoo $version source"
+  git_as "" clone --quiet --depth 1 --branch "$VERSION" --single-branch https://github.com/odoo/odoo.git "$IDIR/odoo"
+
+  log "[$name] creating virtualenv"
+  as_user "$IUSER" "$ZINK_HOME/tool/bin/uv" venv --python "$PYVER" --python-preference only-managed "$IDIR/venv"
+  install_requirements
+  render_conf
+  write_unit
+
+  if (( init )); then
+    log "[$name] initialising database (base module)"
+    as_user "$IUSER" "$IDIR/venv/bin/python" "$IDIR/odoo/odoo-bin" -c "$IDIR/odoo.conf" \
+      -d "$IDB" -i base --without-demo=all --stop-after-init --workers=0 --max-cron-threads=0
+    printf '%s\n' "env.ref('base.user_admin').password = __import__('os').environ['ZINK_PW']" "env.cr.commit()" |
+      as_user "$IUSER" env ZINK_PW="$ADMIN_PW" "$IDIR/venv/bin/python" "$IDIR/odoo/odoo-bin" shell \
+        -c "$IDIR/odoo.conf" -d "$IDB" --workers=0 --max-cron-threads=0 --no-http >/dev/null
+    systemctl enable "zink-$NAME.service" >/dev/null 2>&1
+    svc_start
+    wait_healthy "$PORT" 180 || warn "instance did not report healthy within 3 minutes; see: zink logs $NAME"
+  else
+    systemctl enable "zink-$NAME.service" >/dev/null 2>&1
+  fi
+  trap - EXIT
+  CREATING=""
+}
+
+# ================================================================ commands ====
+cmd_create() {
+  need_root
+  local name="" version="" domain="" prod=0
+  while (( $# )); do
+    case $1 in
+      --version) version=$2; shift 2 ;;
+      --domain) domain=$2; shift 2 ;;
+      --production) prod=1; shift ;;
+      -*) die "unknown option: $1" ;;
+      *) if [[ -z $name ]]; then name=$1; else die "unexpected argument: $1"; fi; shift ;;
+    esac
+  done
+  [[ -n $name && -n $version ]] || die "usage: zink create NAME --version 17.0 [--domain d.example.com] [--production]"
+  create_instance "$name" "$version" "$prod" 1
+  load_instance "$name"
+  if [[ -n $domain ]]; then cmd_domain add "$name" "$domain" || warn "domain setup failed; retry: zink domain add $name $domain"; fi
+  echo
+  log "Instance '$NAME' is ready"
+  echo "    Odoo        $VERSION   (production: $([[ $PRODUCTION == 1 ]] && echo yes || echo no))"
+  echo "    Local URL   http://127.0.0.1:$PORT"
+  if [[ -n $domain ]]; then echo "    Public URL  https://$domain"; fi
+  echo "    Login       admin / $ADMIN_PW"
+  echo "    Master pw   $MASTER_PW   (also in: zink info $NAME --show-secrets)"
+  echo "    Next        zink repo add $NAME <name> <git-url>   then   zink deploy $NAME"
+}
+
+cmd_remove() {
+  need_root
+  local name="${1:-}" keep=0
+  [[ -n $name ]] || die "usage: zink remove NAME [--keep-backups]"
+  shift
+  [[ ${1:-} == --keep-backups ]] && keep=1
+  load_instance "$name"
+  confirm "Permanently delete '$NAME' (database, files$([[ $keep == 0 ]] && echo ', backups'))?" || die "aborted"
+  destroy_instance "$name" "$keep"
+  log "removed '$name'"
+}
+
+cmd_list() {
+  local n
+  printf '%-18s %-6s %-9s %-6s %-5s %-8s %s\n' NAME ODOO STATE PORT PROD MEMORY DOMAINS
+  for n in $(list_instances); do
+    ( load_instance "$n"
+      local st mem
+      st=$(systemctl is-active "zink-$NAME.service" 2>/dev/null || true)
+      mem=$(systemctl show -p MemoryCurrent --value "zink-$NAME.service" 2>/dev/null || true)
+      if [[ $mem =~ ^[0-9]+$ ]]; then mem="$(( mem / 1048576 ))M"; else mem="-"; fi
+      printf '%-18s %-6s %-9s %-6s %-5s %-8s %s\n' "$NAME" "$VERSION" "${st:-unknown}" "$PORT" \
+        "$([[ $PRODUCTION == 1 ]] && echo yes || echo no)" "$mem" "${DOMAINS:-"-"}" )
+  done
+}
+
+cmd_status() {
+  if [[ -n ${1:-} ]]; then cmd_info "$1"; return; fi
+  local ram free
+  ram=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)
+  free=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
+  echo "Server    $(hostname)   load $(cut -d' ' -f1-3 /proc/loadavg)   cpus $(nproc)"
+  echo "Memory    ${free}M available of ${ram}M"
+  echo "Disk      $(df -h --output=pcent,avail "$ZINK_HOME" 2>/dev/null | tail -1 | xargs) (used, free) at $ZINK_HOME"
+  echo
+  cmd_list
+}
+
+cmd_info() {
+  local name="${1:-}"; [[ -n $name ]] || die "usage: zink info NAME [--show-secrets]"
+  load_instance "$name"
+  local st; st=$(systemctl is-active "zink-$NAME.service" 2>/dev/null || true)
+  echo "Name         $NAME"
+  echo "Odoo         $VERSION  (python $PYVER)"
+  echo "State        ${st:-unknown}"
+  echo "Production   $([[ $PRODUCTION == 1 ]] && echo yes || echo no)"
+  echo "Ports        http $PORT, gevent $GEVENT_PORT"
+  echo "Domains      ${DOMAINS:-none}"
+  echo "Created      $CREATED"
+  echo "Last deploy  ${LAST_DEPLOY:-never}"
+  [[ -n $STAGING_OF ]] && echo "Staging of   $STAGING_OF"
+  echo "Directory    $IDIR"
+  echo "Disk         $(du -sh "$IDIR" 2>/dev/null | cut -f1)"
+  echo "Backups      $(backup_list "$NAME" | wc -l) (latest: $(backup_list "$NAME" | tail -1 || true))"
+  echo "Repos"
+  repos_list "$NAME" | awk -F'|' '{printf "  - %s  %s@%s %s\n", $1, $2, $3, ($5!="" ? "["$5"]" : "")}'
+  if [[ ${2:-} == --show-secrets ]]; then
+    echo "Admin login  admin / $ADMIN_PW"
+    echo "Master pw    $MASTER_PW"
+  fi
+}
+
+cmd_start()   { need_root; load_instance "${1:?usage: zink start NAME}"; svc_start;   log "started $NAME"; }
+cmd_stop()    { need_root; load_instance "${1:?usage: zink stop NAME}";  svc_stop;    log "stopped $NAME"; }
+cmd_restart() { need_root; load_instance "${1:?usage: zink restart NAME}"; svc_restart; log "restarted $NAME"; }
+
+cmd_repo() {
+  need_root
+  local sub=${1:-}; shift || true
+  case $sub in
+    add)
+      local name="" rname="" url="" br="" subdir="" flags=() private=0
+      while (( $# )); do
+        case $1 in
+          --branch) br=$2; shift 2 ;;
+          --subdir) subdir=$2; shift 2 ;;
+          --enterprise) flags+=(enterprise); shift ;;
+          --private) private=1; shift ;;
+          -*) die "unknown option: $1" ;;
+          *) if [[ -z $name ]]; then name=$1; elif [[ -z $rname ]]; then rname=$1; elif [[ -z $url ]]; then url=$1; else die "unexpected: $1"; fi; shift ;;
+        esac
+      done
+      [[ -n $name && -n $rname && -n $url ]] || die "usage: zink repo add INSTANCE NAME GIT_URL [--branch B] [--subdir D] [--enterprise] [--private]"
+      load_instance "$name"
+      [[ $rname =~ ^[a-z0-9][a-z0-9._-]*$ && $rname != odoo ]] || die "invalid repo name '$rname'"
+      if grep -q "^$rname|" "$(inst_repos "$NAME")" 2>/dev/null; then die "repo '$rname' already added"; fi
+      if [[ $url == git@* || $url == ssh://* ]]; then private=1; fi
+      if (( private )); then flags+=(private); fi
+      br=${br:-$VERSION}
+      local fl; fl=$(IFS=,; echo "${flags[*]:-}")
+      if (( private )); then
+        if [[ ! -f $IDIR/keys/$rname ]]; then
+          as_user "$IUSER" ssh-keygen -q -t ed25519 -N '' -C "zink-$NAME-$rname" -f "$IDIR/keys/$rname"
+        fi
+        echo
+        echo "Add this read-only DEPLOY KEY to the repository (GitHub: Settings > Deploy keys):"
+        echo
+        cat "$IDIR/keys/$rname.pub"
+        echo
+        if [[ -t 0 ]] && (( ! YES )); then read -r -p "Press Enter once the key is added... " _; fi
+      fi
+      mkdir -p "$ZINK_ETC/instances"
+      echo "$rname|$url|$br|$subdir|$fl" >> "$(inst_repos "$NAME")"
+      local key=""; if (( private )); then key="$IDIR/keys/$rname"; fi
+      if sync_target "$rname" "$IDIR/repos/$rname" "$url" "$br" "$key"; then
+        render_conf
+        if svc_active; then svc_restart; fi
+        log "[$NAME] repo '$rname' added. Install modules with: zink modules install $NAME <module,...>"
+      else
+        warn "repo registered but not cloned yet. Fix access, then run: zink deploy $NAME"
+      fi
+      ;;
+    remove)
+      local name=${1:-} rname=${2:-}
+      [[ -n $name && -n $rname ]] || die "usage: zink repo remove INSTANCE NAME"
+      load_instance "$name"
+      confirm "Remove repo '$rname' from '$NAME'? (installed modules from it will break)" || die "aborted"
+      local f; f=$(inst_repos "$NAME")
+      { grep -v "^$rname|" "$f" || true; } > "$f.tmp"; mv "$f.tmp" "$f"
+      rm -rf "${IDIR:?}/repos/$rname" "$IDIR/keys/$rname" "$IDIR/keys/$rname.pub"
+      render_conf
+      if svc_active; then svc_restart; fi
+      ;;
+    list)
+      load_instance "${1:?usage: zink repo list INSTANCE}"
+      repos_list "$NAME" | awk -F'|' '{printf "%-16s %-50s %-8s %s %s\n", $1, $2, $3, $4, $5}'
+      ;;
+    *) die "usage: zink repo add|remove|list ..." ;;
+  esac
+}
+
+cmd_deploy() {
+  need_root
+  local name="" modules="" core=0 do_backup=1 do_upgrade=1 force=0 queue=0
+  while (( $# )); do
+    case $1 in
+      --modules) modules=$2; shift 2 ;;
+      --core) core=1; shift ;;
+      --no-backup) do_backup=0; shift ;;
+      --no-upgrade) do_upgrade=0; shift ;;
+      --force) force=1; shift ;;
+      --wait) queue=1; shift ;;
+      -*) die "unknown option: $1" ;;
+      *) name=$1; shift ;;
+    esac
+  done
+  [[ -n $name ]] || die "usage: zink deploy NAME [--modules a,b|all] [--core] [--no-backup] [--no-upgrade] [--force]"
+  load_instance "$name"
+  if (( queue )); then lock_instance "$NAME" wait; else lock_instance "$NAME"; fi
+  local t0=$SECONDS
+
+  # 1. Fetch while the instance keeps serving traffic.
+  log "[$NAME] fetching updates (instance stays online)"
+  local -a labels=() dirs=() keys=() olds=() news=()
+  local label dir url br key changed=0 failed=0
+  while IFS='|' read -r label dir url br key; do
+    [[ -n $label ]] || continue
+    if sync_target "$label" "$dir" "$url" "$br" "$key"; then
+      labels+=("$label"); dirs+=("$dir"); keys+=("$key"); olds+=("$T_OLD"); news+=("$T_NEW")
+      if [[ $T_OLD != "$T_NEW" ]]; then changed=1; fi
+    else
+      failed=1
+    fi
+  done < <(deploy_targets "$core")
+  (( failed )) && die "could not fetch every repository; nothing was changed"
+  if (( ! changed && ! force )) && [[ -z $modules ]]; then
+    log "[$NAME] already up to date"
+    return 0
+  fi
+
+  # 2. Safety net for production.
+  BACKUP_STAMP=""
+  if [[ $PRODUCTION == 1 ]] && (( do_backup )); then backup_instance predeploy; fi
+
+  # 3. Record the previous state for rollback.
+  mkdir -p "$ZINK_VAR"
+  : > "$ZINK_VAR/$NAME.prev"
+  local i
+  for i in "${!labels[@]}"; do
+    [[ -n ${olds[$i]} ]] && echo "${labels[$i]}|${dirs[$i]}|${olds[$i]}" >> "$ZINK_VAR/$NAME.prev"
+  done
+  [[ -n $BACKUP_STAMP ]] && echo "#backup|$BACKUP_STAMP" >> "$ZINK_VAR/$NAME.prev"
+
+  # 4. Short downtime window: stop, check out, install deps, upgrade, start.
+  local was=$RUNNING oldreq; oldreq=$(cat "$IDIR/.reqhash" 2>/dev/null || true)
+  log "[$NAME] applying (downtime starts)"
+  if svc_active; then systemctl stop "zink-$NAME.service"; fi
+  local touched=()
+  for i in "${!labels[@]}"; do
+    [[ ${olds[$i]} != "${news[$i]}" ]] || continue
+    if [[ -n ${olds[$i]} ]]; then git_as "${keys[$i]}" -C "${dirs[$i]}" reset --quiet --hard "${news[$i]}"; fi
+    touched+=("$i")
+  done
+
+  local ok=1
+  if [[ $(req_hash) != "$oldreq" ]]; then install_requirements || ok=0; fi
+  render_conf
+
+  local mods=""
+  if (( ok && do_upgrade )); then
+    if [[ -n $modules ]]; then
+      mods=$modules
+    else
+      local m list=()
+      for i in "${touched[@]}"; do
+        [[ -n ${olds[$i]} ]] || continue
+        m=$(changed_modules "${dirs[$i]}" "${olds[$i]}" "${news[$i]}")
+        [[ -n $m ]] && list+=("$m")
+      done
+      if (( ${#list[@]} )); then mods=$(IFS=,; echo "${list[*]}" | tr ',' '\n' | sort -u | paste -sd, -); fi
+    fi
+    if [[ -n $mods ]]; then
+      log "[$NAME] upgrading modules: $mods"
+      as_user "$IUSER" "$IDIR/venv/bin/python" "$IDIR/odoo/odoo-bin" -c "$IDIR/odoo.conf" \
+        -d "$IDB" -u "$mods" --stop-after-init --workers=0 --max-cron-threads=0 || ok=0
+    fi
+  fi
+
+  if (( ok )) && [[ $was == 1 ]]; then
+    svc_start
+    wait_healthy "$PORT" 180 || ok=0
+  fi
+
+  if (( ! ok )); then
+    warn "[$NAME] deploy failed; rolling back code"
+    deploy_rollback_code
+    if [[ $was == 1 ]]; then svc_start; wait_healthy "$PORT" 180 || warn "instance still unhealthy after rollback: zink logs $NAME"; fi
+    [[ -n $BACKUP_STAMP ]] && warn "database backup taken before this deploy: $BACKUP_STAMP (zink restore $NAME $BACKUP_STAMP)"
+    alert "deploy-$NAME" "deploy of '$NAME' failed and was rolled back"
+    die "deploy failed"
+  fi
+  state_set "$NAME" LAST_DEPLOY "$(date -Is)"
+  log "[$NAME] deployed in $(( SECONDS - t0 ))s${mods:+, upgraded: $mods}"
+}
+
+deploy_rollback_code() { # uses $ZINK_VAR/$NAME.prev
+  local label dir sha reqnow
+  while IFS='|' read -r label dir sha; do
+    [[ $label == "#backup" || -z $sha ]] && continue
+    git_as "" -C "$dir" reset --quiet --hard "$sha" || warn "could not reset $label to $sha"
+  done < "$ZINK_VAR/$NAME.prev"
+  reqnow=$(cat "$IDIR/.reqhash" 2>/dev/null || true)
+  if [[ $(req_hash) != "$reqnow" ]]; then install_requirements || warn "dependency rollback failed"; fi
+  render_conf
+}
+
+cmd_rollback() {
+  need_root
+  local name="" with_db=0
+  while (( $# )); do
+    case $1 in --with-db) with_db=1; shift ;; *) name=$1; shift ;; esac
+  done
+  [[ -n $name ]] || die "usage: zink rollback NAME [--with-db]"
+  load_instance "$name"
+  [[ -s $ZINK_VAR/$NAME.prev ]] || die "nothing to roll back to"
+  lock_instance "$NAME"
+  confirm "Roll '$NAME' back to the commits before the last deploy$([[ $with_db == 1 ]] && echo ' AND restore the pre-deploy database')?" || die "aborted"
+  local was=$RUNNING
+  if svc_active; then systemctl stop "zink-$NAME.service"; fi
+  deploy_rollback_code
+  if (( with_db )); then
+    local stamp; stamp=$(sed -n 's/^#backup|//p' "$ZINK_VAR/$NAME.prev")
+    [[ -n $stamp ]] || die "no pre-deploy backup recorded (it is taken automatically for production instances)"
+    restore_instance "$stamp"
+  fi
+  if [[ $was == 1 ]]; then svc_start; wait_healthy "$PORT" 180 || warn "not healthy yet: zink logs $NAME"; fi
+  log "[$NAME] rolled back"
+}
+
+cmd_modules() {
+  need_root
+  local action=${1:-} name=${2:-} mods=${3:-}
+  [[ $action =~ ^(install|upgrade)$ && -n $name && -n $mods ]] || die "usage: zink modules install|upgrade NAME mod1,mod2|all"
+  load_instance "$name"
+  lock_instance "$NAME"
+  local flag=-i; [[ $action == upgrade ]] && flag=-u
+  local was=$RUNNING
+  if svc_active; then systemctl stop "zink-$NAME.service"; fi
+  as_user "$IUSER" "$IDIR/venv/bin/python" "$IDIR/odoo/odoo-bin" -c "$IDIR/odoo.conf" \
+    -d "$IDB" "$flag" "$mods" --stop-after-init --workers=0 --max-cron-threads=0 || {
+      if [[ $was == 1 ]]; then svc_start; fi
+      die "module $action failed"; }
+  if [[ $was == 1 ]]; then svc_start; fi
+  log "[$NAME] modules ${action}d: $mods"
+}
+
+cmd_domain() {
+  need_root
+  local sub=${1:-}; shift || true
+  case $sub in
+    add)
+      local name=${1:-} d; shift || true
+      [[ -n $name && $# -ge 1 ]] || die "usage: zink domain add INSTANCE DOMAIN [DOMAIN...] [--no-ssl]"
+      local ssl=1 new=()
+      for d in "$@"; do
+        if [[ $d == --no-ssl ]]; then ssl=0; continue; fi
+        [[ $d =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] || die "invalid domain: $d"
+        new+=("$d")
+      done
+      load_instance "$name"
+      local dl=" $DOMAINS "
+      for d in "${new[@]}"; do
+        dns_check "$d" || true
+        [[ $dl == *" $d "* ]] || dl+="$d "
+      done
+      DOMAINS=$(echo "$dl" | xargs)
+      state_set "$NAME" DOMAINS "$DOMAINS"
+      render_nginx; nginx_reload
+      if (( ssl )); then
+        # shellcheck disable=SC2086
+        if cert_issue "$NAME" $DOMAINS; then render_nginx; nginx_reload; log "[$NAME] HTTPS enabled for: $DOMAINS"
+        else warn "certificate request failed (is DNS pointing here and port 80 open?). Site is served over HTTP. Retry: zink domain add $NAME ${new[*]}"; return 1; fi
+      fi
+      ;;
+    remove)
+      local name=${1:-} d=${2:-}
+      [[ -n $name && -n $d ]] || die "usage: zink domain remove INSTANCE DOMAIN"
+      load_instance "$name"
+      DOMAINS=$(echo " $DOMAINS " | sed "s/ $d / /g" | xargs || true)
+      state_set "$NAME" DOMAINS "$DOMAINS"
+      render_nginx; nginx_reload
+      ;;
+    list) load_instance "${1:?usage: zink domain list INSTANCE}"; echo "${DOMAINS:-none}" ;;
+    *) die "usage: zink domain add|remove|list ..." ;;
+  esac
+}
+
+cmd_config() {
+  need_root
+  local sub=${1:-} name=${2:-}
+  [[ -n $sub && -n $name ]] || die "usage: zink config show|get|set|unset|edit|history|restore NAME ..."
+  load_instance "$name"
+  local of hist; of=$(inst_over "$NAME"); hist="$ZINK_VAR/$NAME.config.history"
+  mkdir -p "$hist"; touch "$of"
+  snapshot() { cp -p "$of" "$hist/$(date +%Y%m%dT%H%M%S).overrides"; }
+  apply() { render_conf; if svc_active; then svc_restart; log "[$NAME] config applied, instance restarted"; else log "[$NAME] config written"; fi; }
+  case $sub in
+    show) sed -E 's/^(admin_passwd *= *).*/\1********/' "$IDIR/odoo.conf" ;;
+    get) grep -E "^${3:?key}[[:space:]]*=" "$IDIR/odoo.conf" || die "'$3' not set" ;;
+    set)
+      local k=${3:-} v=${4:-}
+      [[ $k =~ ^[a-z_0-9]+$ && -n $v ]] || die "usage: zink config set NAME key value"
+      if is_locked "$k"; then die "'$k' is managed by zink"; fi
+      snapshot
+      { grep -vE "^[[:space:]]*${k}[[:space:]]*=" "$of" || true; } > "$of.tmp"
+      echo "$k = $v" >> "$of.tmp"; mv "$of.tmp" "$of"
+      apply
+      ;;
+    unset)
+      local k=${3:?usage: zink config unset NAME key}
+      snapshot
+      { grep -vE "^[[:space:]]*${k}[[:space:]]*=" "$of" || true; } > "$of.tmp"; mv "$of.tmp" "$of"
+      apply
+      ;;
+    edit)
+      snapshot
+      local tmp; tmp=$(mktemp)
+      cp "$of" "$tmp"
+      "${EDITOR:-nano}" "$tmp"
+      if ! cmp -s "$of" "$tmp"; then cp "$tmp" "$of"; apply; else log "no changes"; fi
+      rm -f "$tmp"
+      ;;
+    history) ls -1 "$hist" ;;
+    restore)
+      local ts=${3:?usage: zink config restore NAME TIMESTAMP}
+      [[ -f $hist/$ts ]] || die "no such snapshot (see: zink config history $NAME)"
+      snapshot; cp "$hist/$ts" "$of"; apply
+      ;;
+    *) die "unknown config command: $sub" ;;
+  esac
+}
+
+cmd_backup() {
+  need_root
+  local name="" tag=manual every=0
+  while (( $# )); do
+    case $1 in --all) every=1; shift ;; --tag) tag=$2; shift 2 ;; *) name=$1; shift ;; esac
+  done
+  if (( every )); then
+    local n rc=0
+    for n in $(list_instances); do
+      ( load_instance "$n"
+        [[ $PRODUCTION == 1 ]] || exit 0
+        lock_instance "$NAME" wait
+        backup_instance daily ) || { alert "backup-$n" "backup of '$n' FAILED"; rc=1; }
+    done
+    return $rc
+  fi
+  [[ -n $name ]] || die "usage: zink backup NAME [--tag t] | zink backup --all"
+  load_instance "$name"
+  lock_instance "$NAME" wait
+  backup_instance "$tag"
+}
+
+cmd_backups() {
+  local name=${1:?usage: zink backups NAME}
+  load_instance "$name"
+  printf '%-18s %-12s %s\n' STAMP TAG SIZE
+  local s
+  for s in $(backup_list "$NAME"); do
+    printf '%-18s %-12s %s\n' "$s" "$(backup_meta "$NAME" "$s" tag)" "$(du -sh "$(backup_dir "$NAME")/$s" | cut -f1)"
+  done
+}
+
+cmd_restore() {
+  need_root
+  local name=${1:-} stamp=${2:-}
+  [[ -n $name && -n $stamp ]] || die "usage: zink restore NAME STAMP|latest"
+  load_instance "$name"
+  if [[ $stamp == latest ]]; then stamp=$(backup_list "$NAME" | tail -1); fi
+  [[ -n $stamp ]] || die "no backups for $NAME"
+  confirm "Replace the CURRENT database and filestore of '$NAME' with backup $stamp?" || die "aborted"
+  lock_instance "$NAME"
+  restore_instance "$stamp"
+  log "[$NAME] restored from $stamp"
+}
+
+cmd_staging() {
+  need_root
+  local name=${1:-}; [[ -n $name ]] || die "usage: zink staging PRODUCTION_NAME"
+  cd /   # the postgres user must not inherit an unreadable working directory
+  load_instance "$name"
+  local stg="$name-stg"
+  validate_name "$stg"
+  local src_db=$IDB src_dir=$IDIR src_ver=$VERSION src_name=$NAME
+  if [[ -f $(inst_state "$stg") ]]; then
+    confirm "Staging '$stg' exists. Rebuild it from '$src_name' (its data is replaced)?" || die "aborted"
+    destroy_instance "$stg" 1
+  fi
+  create_instance "$stg" "$src_ver" 0 0
+  load_instance "$stg"
+  state_set "$stg" STAGING_OF "$src_name"
+  # same repositories and deploy keys as the source instance
+  if [[ -f $(inst_repos "$src_name") ]]; then cp "$(inst_repos "$src_name")" "$(inst_repos "$stg")"; fi
+  if [[ -d $src_dir/keys ]]; then
+    cp -a "$src_dir/keys/." "$IDIR/keys/" 2>/dev/null || true
+    chown -R "$IUSER:$IUSER" "$IDIR/keys"; chmod 600 "$IDIR"/keys/* 2>/dev/null || true
+  fi
+  local label dir url br key
+  while IFS='|' read -r label dir url br key; do
+    [[ -n $label ]] || continue
+    sync_target "$label" "$dir" "$url" "$br" "$key" || warn "could not fetch $label for staging"
+  done < <(deploy_targets 0)
+  log "[$stg] copying database from $src_name"
+  runuser -u postgres -- pg_dump -Fc "$src_db" |
+    runuser -u postgres -- pg_restore --no-owner --role="$IUSER" -d "$IDB" ||
+    warn "pg_restore reported non-fatal errors"
+  log "[$stg] cloning filestore (hard links: instant, no extra disk)"
+  mkdir -p "$IDIR/data/filestore"
+  if [[ -d $src_dir/data/filestore/$src_db ]]; then
+    rm -rf "$IDIR/data/filestore/$IDB"
+    cp -al "$src_dir/data/filestore/$src_db" "$IDIR/data/filestore/$IDB"
+  fi
+  chown "$IUSER:$IUSER" "$IDIR/data" "$IDIR/data/filestore"   # never recurse: files are shared with production
+  render_conf
+  log "[$stg] neutralising (mail, crons, integrations disabled)"
+  if ! as_user "$IUSER" "$IDIR/venv/bin/python" "$IDIR/odoo/odoo-bin" neutralize -c "$IDIR/odoo.conf" -d "$IDB" 2>/dev/null; then
+    warn "odoo-bin neutralize unavailable; applying minimal SQL fallback"
+    local t
+    for t in ir_mail_server fetchmail_server ir_cron; do
+      as_user "$IUSER" psql -d "$IDB" -qAt -c "UPDATE $t SET active = false" 2>/dev/null || true
+    done
+  fi
+  systemctl enable "zink-$NAME.service" >/dev/null 2>&1
+  svc_start
+  wait_healthy "$PORT" 180 || warn "staging not healthy yet: zink logs $stg"
+  log "Staging ready: '$stg' (http://127.0.0.1:$PORT). Expose it with: zink domain add $stg staging.example.com"
+}
+
+cmd_production() {
+  need_root
+  local name=${1:-} mode=${2:-}
+  [[ -n $name && $mode =~ ^(on|off)$ ]] || die "usage: zink production NAME on|off"
+  load_instance "$name"
+  if [[ $mode == on ]]; then PRODUCTION=1; else PRODUCTION=0; fi
+  state_set "$NAME" PRODUCTION "$PRODUCTION"
+  render_conf
+  if svc_active; then svc_restart; fi
+  log "[$NAME] production = $mode  (daily backups $([[ $mode == on ]] && echo enabled || echo disabled))"
+}
+
+cmd_tune() {
+  need_root
+  local n
+  for n in ${1:-$(list_instances)}; do
+    ( load_instance "$n"
+      render_conf
+      log "[$NAME] $(grep -E '^(workers|max_cron_threads|limit_memory_soft) ' "$IDIR/odoo.conf" | tr -s ' ' | paste -sd' ' -)"
+      if [[ ${2:-} == --apply ]] && svc_active; then svc_restart; fi )
+  done
+  [[ ${2:-} == --apply ]] || log "re-run with --apply to restart instances with the new values"
+}
+
+cmd_logs() {
+  local name="" follow=0 lines=200 errors=0 grep_pat="" since=""
+  while (( $# )); do
+    case $1 in
+      -f|--follow) follow=1; shift ;;
+      -n) lines=$2; shift 2 ;;
+      -e|--errors) errors=1; shift ;;
+      -g|--grep) grep_pat=$2; shift 2 ;;
+      --since) since=$2; shift 2 ;;
+      *) name=$1; shift ;;
+    esac
+  done
+  [[ -n $name ]] || die "usage: zink logs NAME [-f] [-n N] [-e] [-g PATTERN] [--since '1 hour ago']"
+  load_instance "$name"
+  local j=(journalctl -u "zink-$NAME.service" -o cat --no-pager -n "$lines")
+  if [[ -n $since ]]; then j+=(--since "$since"); fi
+  if (( follow )); then j+=(-f); fi
+  local filter=(cat)
+  if (( errors )); then filter=(grep --line-buffered -E ' (ERROR|CRITICAL|WARNING) '); fi
+  if [[ -n $grep_pat ]]; then
+    "${j[@]}" | "${filter[@]}" | grep --line-buffered -E -- "$grep_pat"
+  else
+    "${j[@]}" | "${filter[@]}"
+  fi
+}
+
+cmd_shell() {
+  need_root
+  load_instance "${1:?usage: zink shell NAME}"
+  cd "$IDIR"
+  exec runuser -u "$IUSER" -- env HOME="$IDIR" VIRTUAL_ENV="$IDIR/venv" PATH="$IDIR/venv/bin:$PATH" \
+    PS1="[zink:$NAME] \w\$ " bash --noprofile --norc -i
+}
+
+cmd_odoo_shell() {
+  need_root
+  load_instance "${1:?usage: zink odoo-shell NAME}"
+  as_user "$IUSER" "$IDIR/venv/bin/python" "$IDIR/odoo/odoo-bin" shell -c "$IDIR/odoo.conf" -d "$IDB" \
+    --workers=0 --max-cron-threads=0 --no-http
+}
+
+cmd_psql() {
+  need_root
+  load_instance "${1:?usage: zink psql NAME}"
+  cd "$IDIR"
+  exec runuser -u "$IUSER" -- psql "$IDB"
+}
+
+# Run from a systemd timer every minute: restarts hung instances, alerts on trouble.
+cmd_health() {
+  need_root
+  local quiet=0 n
+  [[ ${1:-} == --all ]] && shift
+  [[ ${1:-} == --quiet ]] && quiet=1
+  mkdir -p "$ZINK_RUN/health"
+  for n in $(list_instances); do
+    ( load_instance "$n"
+      [[ $RUNNING == 1 ]] || exit 0
+      f="$ZINK_RUN/health/$NAME"
+      if svc_active && curl -fs -m 8 -o /dev/null "http://127.0.0.1:$PORT/web/health"; then
+        rm -f "$f"; (( quiet )) || echo "$NAME ok"
+      else
+        c=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$c" > "$f"
+        (( quiet )) || echo "$NAME FAILING ($c)"
+        if (( c >= 3 )); then
+          systemctl restart "zink-$NAME.service" || true
+          rm -f "$f"
+          alert "health-$NAME" "'$NAME' failed 3 health checks in a row; restarted it"
+        fi
+      fi )
+  done
+  local use
+  use=$(df --output=pcent "$ZINK_HOME" 2>/dev/null | tail -1 | tr -dc '0-9')
+  if [[ -n $use ]] && (( use >= 90 )); then alert "disk" "disk is ${use}% full"; fi
+}
+
+# ----------------------------------------------------------------- webhook ----
+cmd_webhook() {
+  need_root
+  local sub=${1:-}; shift || true
+  case $sub in
+    enable)
+      local domain=${1:-}
+      mkdir -p "$ZINK_ETC"
+      if [[ ! -f $ZINK_ETC/webhook.secret ]]; then (umask 077; openssl rand -hex 32 > "$ZINK_ETC/webhook.secret"); fi
+      cat > /etc/systemd/system/zink-webhook.service <<EOF
+[Unit]
+Description=zink GitHub push-to-deploy webhook
+After=network.target
+
+[Service]
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 $ZINK_LIB/zink-webhook.py --port 9000
+Restart=on-failure
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      systemctl daemon-reload
+      systemctl enable --now zink-webhook.service
+      if [[ -n $domain ]]; then
+        cat > /etc/nginx/sites-available/zink-webhook.conf <<EOF
+# Managed by zink
+server {
+  listen 80;
+  listen [::]:80;
+  server_name $domain;
+  location ^~ /.well-known/acme-challenge/ { root /var/www/zink-acme; }
+  location = /hook { proxy_pass http://127.0.0.1:9000; include snippets/zink-proxy.conf; }
+  location / { return 404; }
+}
+EOF
+        ln -sf /etc/nginx/sites-available/zink-webhook.conf /etc/nginx/sites-enabled/zink-webhook.conf
+        nginx_reload
+        if cert_issue zink-webhook "$domain"; then
+          cat > /etc/nginx/sites-available/zink-webhook.conf <<EOF
+# Managed by zink
+server {
+  listen 80;
+  listen [::]:80;
+  server_name $domain;
+  location ^~ /.well-known/acme-challenge/ { root /var/www/zink-acme; }
+  location / { return 301 https://\$host\$request_uri; }
+}
+server {
+  listen 443 ssl http2;
+  listen [::]:443 ssl http2;
+  server_name $domain;
+  ssl_certificate /etc/letsencrypt/live/zink-webhook/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/zink-webhook/privkey.pem;
+  ssl_protocols TLSv1.2 TLSv1.3;
+  location = /hook { proxy_pass http://127.0.0.1:9000; include snippets/zink-proxy.conf; }
+  location / { return 404; }
+}
+EOF
+          nginx_reload
+          domain="https://$domain"
+        else
+          domain="http://$domain"
+          warn "certificate failed; the hook is reachable over HTTP only"
+        fi
+      fi
+      echo
+      log "Webhook enabled. In GitHub: Settings > Webhooks > Add webhook"
+      echo "    Payload URL   ${domain:+$domain/hook}${domain:-http://<this-server>:9000/hook (put it behind nginx + TLS: zink webhook enable <domain>)}"
+      echo "    Content type  application/json"
+      echo "    Secret        $(cat "$ZINK_ETC/webhook.secret")"
+      echo "    Events        Just the push event"
+      ;;
+    secret) cat "$ZINK_ETC/webhook.secret" ;;
+    disable) systemctl disable --now zink-webhook.service ;;
+    status) systemctl status zink-webhook.service --no-pager ;;
+    *) die "usage: zink webhook enable [DOMAIN] | disable | status | secret" ;;
+  esac
+}
+
+# -------------------------------------------------------------- init/update ----
+cmd_init() {
+  need_root
+  local email="" wk=1
+  while (( $# )); do
+    case $1 in --email) email=$2; shift 2 ;; --no-wkhtmltopdf) wk=0; shift ;; *) die "unknown option: $1" ;; esac
+  done
+  [[ -r /etc/os-release ]] && . /etc/os-release
+  if [[ ${ID:-} != ubuntu ]]; then warn "zink targets Ubuntu 24.04+; detected '${PRETTY_NAME:-unknown}'"; fi
+  log "installing system packages"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq git curl ca-certificates rsync openssl build-essential python3 python3-venv \
+    libpq-dev libxml2-dev libxslt1-dev libldap2-dev libsasl2-dev libjpeg-dev zlib1g-dev libffi-dev \
+    libssl-dev libfreetype6-dev liblcms2-dev libwebp-dev fontconfig xfonts-75dpi xfonts-base node-less \
+    postgresql postgresql-contrib nginx certbot >/dev/null
+  if (( wk )) && ! have wkhtmltopdf; then
+    local arch; arch=$(dpkg --print-architecture)
+    local deb="wkhtmltox_0.12.6.1-3.jammy_${arch}.deb"
+    log "installing patched wkhtmltopdf (needed for PDF reports)"
+    if curl -fsSL -o "/tmp/$deb" "https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-3/$deb" &&
+       apt-get install -y -qq "/tmp/$deb" >/dev/null; then :; else
+      warn "patched wkhtmltopdf install failed; falling back to the distro package (headers/footers may not render)"
+      apt-get install -y -qq wkhtmltopdf >/dev/null || warn "no wkhtmltopdf available"
+    fi
+    rm -f "/tmp/$deb"
+  fi
+  getent group zink >/dev/null || groupadd --system zink
+  install -d -m 755 "$ZINK_HOME" "$ZINK_HOME/instances" "$ZINK_ETC" "$ZINK_ETC/instances"
+  install -d -m 700 "$ZINK_BACKUPS"
+  install -d -m 2775 -g zink "$ZINK_VAR" "$ZINK_VAR/uv-cache"
+  install -d -m 755 /var/www/zink-acme
+  if [[ ! -x $ZINK_HOME/tool/bin/uv ]]; then
+    log "installing uv (fast Python/dependency manager)"
+    python3 -m venv "$ZINK_HOME/tool"
+    "$ZINK_HOME/tool/bin/pip" install -q uv
+  fi
+  cat > /etc/nginx/snippets/zink-proxy.conf <<'EOF'
+proxy_http_version 1.1;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-Host $host;
+proxy_read_timeout 720s;
+proxy_connect_timeout 60s;
+proxy_send_timeout 720s;
+proxy_redirect off;
+EOF
+  cat > /etc/nginx/conf.d/zink.conf <<'EOF'
+map $http_upgrade $zink_connection_upgrade {
+  default upgrade;
+  ''      close;
+}
+EOF
+  cat > /etc/systemd/system/zink-backup.service <<EOF
+[Unit]
+Description=zink: back up production instances
+
+[Service]
+Type=oneshot
+ExecStart=$ZINK_BIN backup --all
+Nice=10
+IOSchedulingClass=idle
+EOF
+  cat > /etc/systemd/system/zink-backup.timer <<'EOF'
+[Unit]
+Description=zink: daily backups
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  cat > /etc/systemd/system/zink-health.service <<EOF
+[Unit]
+Description=zink: health checks and self-healing
+
+[Service]
+Type=oneshot
+ExecStart=$ZINK_BIN health --all --quiet
+EOF
+  cat > /etc/systemd/system/zink-health.timer <<'EOF'
+[Unit]
+Description=zink: health checks every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+
+[Install]
+WantedBy=timers.target
+EOF
+  if [[ ! -f $ZINK_ETC/zink.conf ]]; then
+    cat > "$ZINK_ETC/zink.conf" <<EOF
+# zink server settings (sourced by /usr/local/bin/zink)
+ZINK_EMAIL="$email"             # Let's Encrypt expiry notices
+ZINK_KEEP=7                     # backups kept per instance
+ZINK_ALERT_WEBHOOK=""           # Slack-compatible incoming webhook URL
+ZINK_BACKUP_REMOTE=""           # rclone remote, e.g. "s3remote:bucket/zink" (needs rclone)
+EOF
+  elif [[ -n $email ]]; then
+    sed -i "s|^ZINK_EMAIL=.*|ZINK_EMAIL=\"$email\"|" "$ZINK_ETC/zink.conf"
+  fi
+  systemctl daemon-reload
+  systemctl enable --now zink-backup.timer zink-health.timer >/dev/null 2>&1
+  systemctl enable --now nginx postgresql >/dev/null 2>&1
+  nginx_reload
+  log "server ready. Create your first instance: zink create mysite --version 17.0 --domain odoo.example.com --production"
+}
+
+cmd_self_update() {
+  need_root
+  local tmp; tmp=$(mktemp -d)
+  curl -fsSL "$ZINK_REPO_RAW/zink" -o "$tmp/zink"
+  curl -fsSL "$ZINK_REPO_RAW/zink-webhook.py" -o "$tmp/zink-webhook.py"
+  bash -n "$tmp/zink" || die "downloaded script failed a syntax check; not installing"
+  install -m 755 "$tmp/zink" "$ZINK_BIN"
+  install -d "$ZINK_LIB"; install -m 755 "$tmp/zink-webhook.py" "$ZINK_LIB/zink-webhook.py"
+  rm -rf "$tmp"
+  "$ZINK_BIN" init >/dev/null
+  if systemctl is-enabled --quiet zink-webhook.service 2>/dev/null; then systemctl restart zink-webhook.service; fi
+  log "updated to $("$ZINK_BIN" version)"
+}
+
+usage() {
+  cat <<EOF
+${C_B}zink $ZINK_VERSION${C_0} - lean, self-hosted Odoo hosting
+
+Server
+  init [--email you@x.com]            prepare this Ubuntu server (packages, nginx, postgres, timers)
+  status                              server + instance overview
+  self-update                         update zink itself
+
+Instances
+  create NAME --version 17.0 [--domain D] [--production]
+  list | info NAME [--show-secrets]
+  start|stop|restart NAME
+  remove NAME [--keep-backups]
+  production NAME on|off              enable real mail workers, daily backups, full tuning
+  tune [NAME] [--apply]               re-balance workers/memory for this server
+
+Code & deploys
+  repo add NAME REPO URL [--branch B] [--subdir D] [--enterprise] [--private]
+  repo list|remove ...
+  deploy NAME [--modules a,b|all] [--core] [--no-backup] [--no-upgrade] [--force]
+  rollback NAME [--with-db]
+  modules install|upgrade NAME a,b
+  webhook enable [DOMAIN]             push-to-deploy from GitHub
+
+Data
+  backup NAME [--tag t] | backup --all
+  backups NAME                        list backups
+  restore NAME STAMP|latest
+  staging NAME                        neutralised copy of production as NAME-stg
+
+Web & config
+  domain add NAME DOMAIN [--no-ssl] | domain remove NAME DOMAIN | domain list NAME
+  config show|get|set|unset|edit|history|restore NAME ...
+
+Debug
+  logs NAME [-f] [-n N] [-e] [-g PATTERN] [--since T]
+  shell NAME | odoo-shell NAME | psql NAME
+  health [--all]
+
+Global flags: --yes (skip confirmations)
+EOF
+}
+
+main() {
+  local args=() a
+  for a in "$@"; do
+    case $a in --yes|-y) YES=1 ;; *) args+=("$a") ;; esac
+  done
+  set -- "${args[@]+"${args[@]}"}"
+  CMD=${1:-help}; shift || true
+  case $CMD in
+    init) cmd_init "$@" ;;
+    create) cmd_create "$@" ;;
+    remove|rm) cmd_remove "$@" ;;
+    list|ls) cmd_list ;;
+    status) cmd_status "$@" ;;
+    info) cmd_info "$@" ;;
+    start) cmd_start "$@" ;;
+    stop) cmd_stop "$@" ;;
+    restart) cmd_restart "$@" ;;
+    repo) cmd_repo "$@" ;;
+    deploy) cmd_deploy "$@" ;;
+    rollback) cmd_rollback "$@" ;;
+    modules) cmd_modules "$@" ;;
+    domain) cmd_domain "$@" ;;
+    config) cmd_config "$@" ;;
+    backup) cmd_backup "$@" ;;
+    backups) cmd_backups "$@" ;;
+    restore) cmd_restore "$@" ;;
+    staging) cmd_staging "$@" ;;
+    production) cmd_production "$@" ;;
+    tune) cmd_tune "$@" ;;
+    logs) cmd_logs "$@" ;;
+    shell) cmd_shell "$@" ;;
+    odoo-shell) cmd_odoo_shell "$@" ;;
+    psql) cmd_psql "$@" ;;
+    health) cmd_health "$@" ;;
+    webhook) cmd_webhook "$@" ;;
+    self-update) cmd_self_update ;;
+    version|--version|-v) echo "zink $ZINK_VERSION" ;;
+    help|--help|-h) usage ;;
+    *) usage >&2; die "unknown command: $CMD" ;;
+  esac
+}
+
+if [[ ${ZINK_SOURCE_ONLY:-0} != 1 ]]; then main "$@"; fi
